@@ -55,6 +55,86 @@ namespace Newtonsoft.Json.Bson.Tests
         private const char Euro = '\u20ac';
 
         [Test]
+        public void ReadCStringsAcrossUtf8BufferBoundaries()
+        {
+            foreach (string value in GetCStringBoundaryValues())
+            {
+                foreach (bool regex in new[] { false, true })
+                {
+                    using (MemoryStream stream = new MemoryStream(CreateCStringBoundaryDocument(value, regex)))
+                    using (BsonDataReader reader = new BsonDataReader(stream))
+                    {
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.StartObject, reader.TokenType);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual(regex ? "regex" : value, reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.String, reader.TokenType);
+                        Assert.AreEqual(regex ? "/" + value + "/im" : "a", reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual("after", reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                        Assert.AreEqual(42L, reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.EndObject, reader.TokenType);
+                        Assert.AreEqual(stream.Length, stream.Position);
+                        Assert.IsFalse(reader.Read());
+                    }
+                }
+            }
+        }
+
+        internal static IEnumerable<string> GetCStringBoundaryValues()
+        {
+            foreach (string character in new[] { "a", "\u00e9", "\u3042", "\ud83d\ude00" })
+            {
+                foreach (int prefixLength in new[] { 0, 1, 2, 3 })
+                {
+                    foreach (int repetitions in new[] { 0, 1, 31, 32, 33, 42, 43, 63, 64, 65, 84, 85, 86, 127, 128, 129, 169, 170, 171, 255, 256, 511 })
+                    {
+                        StringBuilder builder = new StringBuilder(new string('x', prefixLength));
+                        for (int i = 0; i < repetitions; i++)
+                        {
+                            builder.Append(character);
+                        }
+
+                        yield return builder.ToString();
+                    }
+                }
+            }
+        }
+
+        internal static byte[] CreateCStringBoundaryDocument(string value, bool regex)
+        {
+            using (MemoryStream stream = new MemoryStream())
+            {
+                using (BsonDataWriter writer = new BsonDataWriter(stream) { CloseOutput = false })
+                {
+                    writer.WriteStartObject();
+                    writer.WritePropertyName(regex ? "regex" : value);
+                    if (regex)
+                    {
+                        writer.WriteRegex(value, "im");
+                    }
+                    else
+                    {
+                        writer.WriteValue("a");
+                    }
+
+                    writer.WritePropertyName("after");
+                    writer.WriteValue(42);
+                    writer.WriteEndObject();
+                    writer.Flush();
+                }
+
+                return stream.ToArray();
+            }
+        }
+
+        [Test]
         public void DeserializeLargeBsonObject()
         {
             byte[] data = System.IO.File.ReadAllBytes(ResolvePath(@"SpaceShipV2.bson"));
