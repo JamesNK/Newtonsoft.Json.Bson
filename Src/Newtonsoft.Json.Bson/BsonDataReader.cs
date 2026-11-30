@@ -639,9 +639,9 @@ namespace Newtonsoft.Json.Bson
 
                     builder.Append(_charBuffer, 0, charCount);
 
-                    if (lastFullCharStop < byteCount - 1)
+                    if (lastFullCharStop < count - 1)
                     {
-                        offset = byteCount - lastFullCharStop - 1;
+                        offset = count - lastFullCharStop - 1;
                         // copy left over multi byte characters to beginning of buffer for next iteration
                         Array.Copy(_byteBuffer, lastFullCharStop + 1, _byteBuffer, 0, offset);
                     }
