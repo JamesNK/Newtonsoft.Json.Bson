@@ -13,3 +13,5 @@
 The NuGet package targets .NET Framework 4.5 and .NET Standard 2.0. .NET Standard 1.x is no longer supported.
 
 Builds use the .NET 10 SDK. On Windows, the test suite runs on .NET Framework and .NET 10.
+
+NuGet dependency versions are managed in [Directory.Packages.props](./Src/Directory.Packages.props).
