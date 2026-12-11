@@ -567,6 +567,30 @@ namespace Newtonsoft.Json.Bson.Tests
         }
 
         [Test]
+        public void WriteRegexWithNullByteLeavesWriterStateUnchanged()
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BsonDataWriter(stream) { CloseOutput = false })
+            {
+                writer.WriteStartObject();
+                writer.WritePropertyName("regex");
+
+                ExceptionAssert.Throws<JsonWriterException>(() => writer.WriteRegex("a\0b", null),
+                    "Regex pattern must not contain a null byte. Path 'regex'.");
+                ExceptionAssert.Throws<JsonWriterException>(() => writer.WriteRegex("abc", "i\0m"),
+                    "Regex options must not contain a null byte. Path 'regex'.");
+
+                writer.WriteRegex(@"a\0b", null);
+                writer.WriteEndObject();
+
+                stream.Position = 0;
+                JObject result = JObject.Load(new BsonDataReader(stream));
+                Assert.AreEqual(1, result.Count);
+                Assert.AreEqual(@"/a\0b/", (string)result["regex"]);
+            }
+        }
+
+        [Test]
         public void SerializeEmptyAndNullStrings()
         {
             Product p = new Product();
