@@ -413,12 +413,7 @@ namespace Newtonsoft.Json.Bson
         public override void WriteValue(char value)
         {
             base.WriteValue(value);
-            string s = null;
-#if HAVE_CHAR_TO_STRING_WITH_CULTURE
-            s = value.ToString(CultureInfo.InvariantCulture);
-#else
-            s = value.ToString();
-#endif
+            string s = value.ToString(CultureInfo.InvariantCulture);
             AddToken(new BsonString(s, true));
         }
 
