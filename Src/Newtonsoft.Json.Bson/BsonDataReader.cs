@@ -613,51 +613,62 @@ namespace Newtonsoft.Json.Bson
                 {
                     _byteBuffer[count++] = b;
                 }
-                int byteCount = count - offset;
-                totalBytesRead += byteCount;
+                totalBytesRead += count - offset;
 
-                if (count < MaxCharBytesSize && builder == null)
+                if (count < MaxCharBytesSize)
                 {
-                    // pref optimization to avoid reading into a string builder
-                    // if string is smaller than the buffer then return it directly
-                    int length = Encoding.UTF8.GetChars(_byteBuffer, 0, byteCount, _charBuffer, 0);
-
-                    MovePosition(totalBytesRead + 1);
-                    return new string(_charBuffer, 0, length);
+                    return CompleteString(builder, count, totalBytesRead);
                 }
-                else
-                {
-                    // calculate the index of the end of the last full character in the buffer
-                    int lastFullCharStop = GetLastFullCharStop(count - 1);
 
-                    int charCount = Encoding.UTF8.GetChars(_byteBuffer, 0, lastFullCharStop + 1, _charBuffer, 0);
-
-                    if (builder == null)
-                    {
-                        builder = new StringBuilder(MaxCharBytesSize * 2);
-                    }
-
-                    builder.Append(_charBuffer, 0, charCount);
-
-                    if (lastFullCharStop < count - 1)
-                    {
-                        offset = count - lastFullCharStop - 1;
-                        // copy left over multi byte characters to beginning of buffer for next iteration
-                        Array.Copy(_byteBuffer, lastFullCharStop + 1, _byteBuffer, 0, offset);
-                    }
-                    else
-                    {
-                        // reached end of string
-                        if (count < MaxCharBytesSize)
-                        {
-                            MovePosition(totalBytesRead + 1);
-                            return builder.ToString();
-                        }
-
-                        offset = 0;
-                    }
-                }
+                offset = AppendFullBuffer(ref builder);
             }
+        }
+
+        private string CompleteString(StringBuilder builder, int count, int totalBytesRead)
+        {
+            // the terminator has been read so decode all remaining bytes, including any incomplete character
+            int length = Encoding.UTF8.GetChars(_byteBuffer, 0, count, _charBuffer, 0);
+
+            MovePosition(totalBytesRead + 1);
+
+            if (builder == null)
+            {
+                // pref optimization to avoid reading into a string builder
+                // if string is smaller than the buffer then return it directly
+                return new string(_charBuffer, 0, length);
+            }
+
+            builder.Append(_charBuffer, 0, length);
+            return builder.ToString();
+        }
+
+        private int AppendFullBuffer(ref StringBuilder builder)
+        {
+            // calculate the index of the end of the last full character in the buffer
+            int lastFullCharStop = GetLastFullCharStop(MaxCharBytesSize - 1);
+            int leftOver = MaxCharBytesSize - lastFullCharStop - 1;
+
+            // an incomplete UTF-8 character is at most 3 bytes, anything longer is invalid
+            // and is decoded as-is so the reader always makes progress
+            if (leftOver > 3)
+            {
+                lastFullCharStop = MaxCharBytesSize - 1;
+                leftOver = 0;
+            }
+
+            int charCount = Encoding.UTF8.GetChars(_byteBuffer, 0, lastFullCharStop + 1, _charBuffer, 0);
+
+            if (builder == null)
+            {
+                builder = new StringBuilder(MaxCharBytesSize * 2);
+            }
+
+            builder.Append(_charBuffer, 0, charCount);
+
+            // copy left over multi byte characters to beginning of buffer for next iteration
+            Array.Copy(_byteBuffer, lastFullCharStop + 1, _byteBuffer, 0, leftOver);
+
+            return leftOver;
         }
 
         private string ReadLengthString()
