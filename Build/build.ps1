@@ -1,7 +1,7 @@
 ﻿properties { 
-  $zipFileName = "JsonBson10r3.zip"
+  $zipFileName = "JsonBson10r4.zip"
   $majorVersion = "1.0"
-  $majorWithReleaseVersion = "1.0.3"
+  $majorWithReleaseVersion = "1.0.4"
   $nugetPrerelease = $null
   $version = GetVersion $majorWithReleaseVersion
   $packageId = "Newtonsoft.Json.Bson"
@@ -12,27 +12,23 @@
   $treatWarningsAsErrors = $false
   $workingName = if ($workingName) {$workingName} else {"Working"}
   $assemblyVersion = if ($assemblyVersion) {$assemblyVersion} else {$majorVersion + '.0.0'}
-  $netCliChannel = "STS"
-  $netCliVersion = "9.0.300"
   $nugetUrl = "https://dist.nuget.org/win-x86-commandline/latest/nuget.exe"
   $ensureNetCliSdk = $true
   
   $baseDir  = resolve-path ..
   $buildDir = "$baseDir\Build"
   $sourceDir = "$baseDir\Src"
+  $netCliVersion = (Get-Content "$sourceDir\global.json" -Raw | ConvertFrom-Json).sdk.version
   $docDir = "$baseDir\Doc"
   $releaseDir = "$baseDir\Release"
   $workingDir = "$baseDir\$workingName"
 
   $nugetPath = "$buildDir\Temp\nuget.exe"
-  $vswhereVersion = "3.1.7"
-  $vswherePath = "$buildDir\Temp\vswhere.$vswhereVersion"
   $nunitConsoleVersion = "3.8.0"
   $nunitConsolePath = "$buildDir\Temp\NUnit.ConsoleRunner.$nunitConsoleVersion"
 
   $builds = @(
     @{Framework = "netstandard2.0"; TestsFunction = "NetCliTests"; TestFramework = "net8.0"; Enabled=$true},
-    @{Framework = "netstandard1.3"; TestsFunction = "NetCliTests"; TestFramework = "net6.0"; Enabled=$true},
     @{Framework = "net45"; TestsFunction = "NUnitTests"; TestFramework = "net46"; NUnitFramework="net-4.0"; Enabled=$true}
   )
 }
@@ -69,11 +65,7 @@ task Build -depends Clean {
     EnsureDotNetCli
   }
   EnsureNuGetExists
-  EnsureNuGetPackage "vswhere" $vswherePath $vswhereVersion
   EnsureNuGetPackage "NUnit.ConsoleRunner" $nunitConsolePath $nunitConsoleVersion
-
-  $script:msBuildPath = GetMsBuildPath
-  Write-Host "MSBuild path $script:msBuildPath"
 
   NetCliBuild
 }
@@ -123,20 +115,48 @@ task Test -depends Build {
 function NetCliBuild()
 {
   $projectPath = "$sourceDir\Newtonsoft.Json.Bson.slnx"
-  $libraryFrameworks = ($script:enabledBuilds | Select-Object @{Name="Framework";Expression={$_.Framework}} | select -expand Framework) -join ";"
-  $testFrameworks = ($script:enabledBuilds | Select-Object @{Name="Resolved";Expression={if ($_.TestFramework -ne $null) { $_.TestFramework } else { $_.Framework }}} | select -expand Resolved) -join ";"
-
+  $previousLibraryFrameworks = $env:LibraryFrameworks
+  $previousTestFrameworks = $env:TestFrameworks
   $additionalConstants = switch($signAssemblies) { $true { "SIGNED" } default { "" } }
 
-  Write-Host -ForegroundColor Green "Restoring packages for $libraryFrameworks in $projectPath"
-  Write-Host
+  $buildArguments = @(
+    "/t:build"
+    "/v:$msbuildVerbosity"
+    "/p:Configuration=Release"
+    "/p:AssemblyOriginatorKeyFile=$signKeyPath"
+    "/p:SignAssembly=$signAssemblies"
+    "/p:TreatWarningsAsErrors=$treatWarningsAsErrors"
+    "/p:AdditionalConstants=$additionalConstants"
+    "/p:GeneratePackageOnBuild=$buildNuGet"
+    "/p:ContinuousIntegrationBuild=true"
+    "/p:PackageId=$packageId"
+    "/p:VersionPrefix=$majorWithReleaseVersion"
+    "/p:VersionSuffix=$nugetPrerelease"
+    "/p:AssemblyVersion=$assemblyVersion"
+    "/p:FileVersion=$version"
+    "/m"
+  )
 
-  exec { & $script:msBuildPath "/t:restore" "/v:$msbuildVerbosity" "/p:Configuration=Release" "/p:LibraryFrameworks=`"$libraryFrameworks`"" "/p:TestFrameworks=`"$testFrameworks`"" "/m" $projectPath | Out-Default } "Error restoring $projectPath"
+  Push-Location $sourceDir
+  try
+  {
+    $env:LibraryFrameworks = ($script:enabledBuilds.Framework) -join ";"
+    $env:TestFrameworks = ($script:enabledBuilds | ForEach-Object { if ($_.TestFramework) { $_.TestFramework } else { $_.Framework } }) -join ";"
 
-  Write-Host -ForegroundColor Green "Building $libraryFrameworks $assemblyVersion in $projectPath"
-  Write-Host
+    exec { dotnet --version | Out-Default }
 
-  exec { & $script:msBuildPath "/t:build" "/v:$msbuildVerbosity" $projectPath "/p:Configuration=Release" "/p:LibraryFrameworks=`"$libraryFrameworks`"" "/p:TestFrameworks=`"$testFrameworks`"" "/p:AssemblyOriginatorKeyFile=$signKeyPath" "/p:SignAssembly=$signAssemblies" "/p:TreatWarningsAsErrors=$treatWarningsAsErrors" "/p:AdditionalConstants=$additionalConstants" "/p:GeneratePackageOnBuild=$buildNuGet" "/p:ContinuousIntegrationBuild=true" "/p:PackageId=$packageId" "/p:VersionPrefix=$majorWithReleaseVersion" "/p:VersionSuffix=$nugetPrerelease" "/p:AssemblyVersion=$assemblyVersion" "/p:FileVersion=$version" "/m" }
+    Write-Host -ForegroundColor Green "Restoring packages for $env:LibraryFrameworks in $projectPath"
+    exec { dotnet msbuild $projectPath "/t:restore" "/v:$msbuildVerbosity" "/p:Configuration=Release" "/m" | Out-Default } "Error restoring $projectPath"
+
+    Write-Host -ForegroundColor Green "Building $env:LibraryFrameworks $assemblyVersion in $projectPath"
+    exec { dotnet msbuild $projectPath @buildArguments | Out-Default } "Error building $projectPath"
+  }
+  finally
+  {
+    $env:LibraryFrameworks = $previousLibraryFrameworks
+    $env:TestFrameworks = $previousTestFrameworks
+    Pop-Location
+  }
 }
 
 function EnsureDotnetCli()
@@ -149,8 +169,8 @@ function EnsureDotnetCli()
     -Uri "https://dot.net/v1/dotnet-install.ps1" `
     -OutFile "$buildDir\Temp\dotnet-install.ps1"
 
-  exec { & $buildDir\Temp\dotnet-install.ps1 -Channel $netCliChannel -Version $netCliVersion | Out-Default }
-  exec { & $buildDir\Temp\dotnet-install.ps1 -Channel $netCliChannel -Version '3.1.402' | Out-Default }
+  exec { & $buildDir\Temp\dotnet-install.ps1 -Channel LTS -Version $netCliVersion | Out-Default }
+  exec { & $buildDir\Temp\dotnet-install.ps1 -Channel '8.0' -Runtime dotnet | Out-Default }
 }
 
 function EnsureNuGetExists()
@@ -169,30 +189,6 @@ function EnsureNuGetPackage($packageName, $packagePath, $packageVersion)
     Write-Host "Couldn't find $packagePath. Downloading with NuGet"
     exec { & $nugetPath install $packageName -OutputDirectory $buildDir\Temp -Version $packageVersion -ConfigFile "$sourceDir\nuget.config" | Out-Default } "Error restoring $packagePath"
   }
-}
-
-function GetMsBuildPath()
-{
-  $path = & $vswherePath\tools\vswhere.exe -latest -products * -requires Microsoft.Component.MSBuild -property installationPath -prerelease
-  Write-Host "VS path is: $packagePath"
-  if (!($path))
-  {
-    throw "Could not find Visual Studio install path"
-  }
-
-  $msBuildPath = join-path $path 'MSBuild\15.0\Bin\MSBuild.exe'
-  if (Test-Path $msBuildPath)
-  {
-    return $msBuildPath
-  }
-
-  $msBuildPath = join-path $path 'MSBuild\Current\Bin\MSBuild.exe'
-  if (Test-Path $msBuildPath)
-  {
-    return $msBuildPath
-  }
-
-  throw "Could not find MSBuild path"
 }
 
 function NetCliTests($build)

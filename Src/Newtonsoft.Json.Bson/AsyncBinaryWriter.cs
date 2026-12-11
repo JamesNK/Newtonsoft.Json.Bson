@@ -114,14 +114,12 @@ namespace Newtonsoft.Json.Bson
             _writer = writer;
         }
 
-#if HAVE_STREAM_READER_WRITER_CLOSE
         public override void Close()
         {
             // Don't call base.Close(). Let this writer decide
             // whether or not to close the stream.
             _writer.Close();
         }
-#endif
 
         protected override void Dispose(bool disposing)
         {
