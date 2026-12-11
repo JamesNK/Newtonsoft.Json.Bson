@@ -12,4 +12,4 @@
 
 The NuGet package targets .NET Framework 4.5 and .NET Standard 2.0. .NET Standard 1.x is no longer supported.
 
-Builds use the .NET 10 SDK. On Windows, the test suite runs on .NET Framework and .NET 8.
+Builds use the .NET 10 SDK. On Windows, the test suite runs on .NET Framework and .NET 10.
