@@ -473,8 +473,9 @@ namespace Newtonsoft.Json.Bson
             }
             else
             {
-                Stream stream = _reader.BaseStream;
-                if (stream.CanSeek && length - sizeof(int) > stream.Length - stream.Position)
+                // Seekable buffering streams can report only the bytes read so far.
+                Stream stream = GetDirectInputStream();
+                if (stream?.GetType() == typeof(MemoryStream) && length - sizeof(int) > stream.Length - stream.Position)
                 {
                     throw ExceptionUtils.CreateJsonReaderException(this, "BSON document length exceeds the remaining stream length.");
                 }
@@ -482,6 +483,22 @@ namespace Newtonsoft.Json.Bson
 
             _currentContext = new ContainerContext(type) { Length = length, Position = sizeof(int) };
             _stack.Add(_currentContext);
+        }
+
+        private Stream GetDirectInputStream()
+        {
+            // A custom BinaryReader may buffer data beyond the stream's logical read position.
+            Type readerType = _reader.GetType();
+            if (readerType == typeof(BinaryReader)
+#if HAVE_ASYNC
+                || readerType == typeof(AsyncBinaryReader)
+#endif
+            )
+            {
+                return _reader.BaseStream;
+            }
+
+            return null;
         }
 
         private void EnsureDocumentComplete(EndOfStreamException ex)
@@ -906,7 +923,7 @@ namespace Newtonsoft.Json.Bson
         private byte[] ReadBytes(int count)
         {
             MovePosition(count);
-            if (count <= MaxBinaryChunkSize)
+            if (CanReadBinaryDirectly(count))
             {
                 return ReadBinaryChunk(count);
             }
@@ -921,6 +938,22 @@ namespace Newtonsoft.Json.Bson
             }
 
             return CombineBinaryChunks(chunks, count);
+        }
+
+        private bool CanReadBinaryDirectly(int count)
+        {
+            if (count <= MaxBinaryChunkSize)
+            {
+                return true;
+            }
+
+            // Only trust Length and Position to justify a large allocation on these exact types.
+            // Wrappers and subclasses can be seekable but expose buffering or overridden length semantics.
+            Stream stream = GetDirectInputStream();
+            Type streamType = stream?.GetType();
+            return (streamType == typeof(MemoryStream) || streamType == typeof(FileStream))
+                && stream.CanSeek
+                && count <= stream.Length - stream.Position;
         }
 
         private byte[] ReadBinaryChunk(int count)

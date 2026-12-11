@@ -948,19 +948,57 @@ namespace Newtonsoft.Json.Bson.Tests
 
             foreach (bool useAsync in new[] { false, true })
             {
-                using (var reader = new BsonDataReader(new ShortReadStream(document)) { ReadRootValueAsArray = true })
+                foreach (bool seekable in new[] { false, true })
                 {
-                    Assert.IsTrue(await ReadNext(reader, useAsync));
-                    Assert.IsTrue(await ReadNext(reader, useAsync));
-                    CollectionAssert.AreEqual(binary, (byte[])reader.Value);
-                    Assert.IsTrue(await ReadNext(reader, useAsync));
-                    Assert.AreEqual(text, reader.Value);
-                    Assert.IsTrue(await ReadNext(reader, useAsync));
-                    Assert.AreEqual(JsonToken.EndArray, reader.TokenType);
-                    Assert.IsFalse(await ReadNext(reader, useAsync));
+                    using (var reader = new BsonDataReader(new ShortReadStream(document, seekable)) { ReadRootValueAsArray = true })
+                    {
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        CollectionAssert.AreEqual(binary, (byte[])reader.Value);
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.AreEqual(text, reader.Value);
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.AreEqual(JsonToken.EndArray, reader.TokenType);
+                        Assert.IsFalse(await ReadNext(reader, useAsync));
+                    }
                 }
             }
         }
+
+#if NET10_0_OR_GREATER
+        [Test]
+        public async Task ReadLargeBinaryFromMemoryStreamWithOnePayloadAllocation()
+        {
+            byte[] binary = new byte[1024 * 1024];
+            binary[0] = 1;
+            binary[binary.Length - 1] = 2;
+            using (var stream = new MemoryStream())
+            {
+                using (var writer = new BsonDataWriter(stream) { CloseOutput = false })
+                {
+                    writer.WriteStartArray();
+                    writer.WriteValue(binary);
+                    writer.WriteEndArray();
+                }
+
+                foreach (bool useAsync in new[] { false, true })
+                {
+                    stream.Position = 0;
+                    using (var reader = new BsonDataReader(stream) { CloseInput = false, ReadRootValueAsArray = true })
+                    {
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+                        bool read = await ReadNext(reader, useAsync);
+                        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+                        Assert.IsTrue(read);
+                        Assert.IsTrue(allocated < binary.Length + 64 * 1024, "Unexpected allocation: " + allocated);
+                        CollectionAssert.AreEqual(binary, (byte[])reader.Value);
+                    }
+                }
+            }
+        }
+#endif
 
         [Test]
         public async Task ReadLegacyBinaryWithMatchingLengths()
@@ -987,17 +1025,27 @@ namespace Newtonsoft.Json.Bson.Tests
 
         private sealed class ShortReadStream : MemoryStream
         {
-            public ShortReadStream(byte[] data) : base(data)
+            public ShortReadStream(byte[] data, bool seekable = false) : base(data)
             {
+                CanSeek = seekable;
             }
 
-            public override bool CanSeek => false;
-            public override long Length => throw new NotSupportedException();
+            public override bool CanSeek { get; }
+            // For seekable buffering streams, Length can represent only the bytes read so far.
+            public override long Length => CanSeek ? base.Position : throw new NotSupportedException();
 
             public override long Position
             {
-                get => throw new NotSupportedException();
-                set => throw new NotSupportedException();
+                get => CanSeek ? base.Position : throw new NotSupportedException();
+                set
+                {
+                    if (!CanSeek)
+                    {
+                        throw new NotSupportedException();
+                    }
+
+                    base.Position = value;
+                }
             }
 
             public override int Read(byte[] buffer, int offset, int count)

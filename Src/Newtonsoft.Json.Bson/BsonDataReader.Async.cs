@@ -565,7 +565,7 @@ namespace Newtonsoft.Json.Bson
         private async Task<byte[]> ReadBytesAsync(int count, CancellationToken cancellationToken)
         {
             MovePosition(count);
-            if (count <= MaxBinaryChunkSize)
+            if (CanReadBinaryDirectly(count))
             {
                 return await _asyncReader.ReadBytesExactlyAsync(count, cancellationToken).ConfigureAwait(false);
             }
