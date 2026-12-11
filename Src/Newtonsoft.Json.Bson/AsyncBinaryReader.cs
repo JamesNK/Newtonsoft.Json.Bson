@@ -121,7 +121,7 @@ namespace Newtonsoft.Json.Bson
             return stream.ReadAsync(buffer, index, count, cancellationToken);
         }
 
-        public async Task<byte[]> ReadBytesAsync(int count, CancellationToken cancellationToken)
+        public async Task<byte[]> ReadBytesExactlyAsync(int count, CancellationToken cancellationToken)
         {
             Stream stream = BaseStream;
             if (stream == null)
@@ -140,17 +140,13 @@ namespace Newtonsoft.Json.Bson
             {
                 int n = await stream.ReadAsync(result, numRead, count, cancellationToken).ConfigureAwait(false);
                 if (n == 0)
-                    break;
+                {
+                    EndOfStream();
+                }
+
                 numRead += n;
                 count -= n;
             } while (count > 0);
-
-            if (numRead != result.Length)
-            {
-                byte[] copy = new byte[numRead];
-                result.CopyTo(copy, 0);
-                return copy;
-            }
 
             return result;
         }
