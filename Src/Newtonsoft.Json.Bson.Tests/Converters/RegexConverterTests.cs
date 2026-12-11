@@ -70,6 +70,20 @@ namespace Newtonsoft.Json.Bson.Tests.Converters
         }
 
         [Test]
+        public void SerializeRegexWithNullByteThrows()
+        {
+            using (var stream = new MemoryStream())
+            using (var writer = new BsonDataWriter(stream) { AutoCompleteOnClose = false })
+            {
+                JsonSerializer serializer = new JsonSerializer();
+                serializer.Converters.Add(new BsonDataRegexConverter());
+
+                ExceptionAssert.Throws<JsonWriterException>(() =>
+                    serializer.Serialize(writer, new RegexTestClass { Regex = new Regex("a\0b") }));
+            }
+        }
+
+        [Test]
         public void DeserializeFromBson()
         {
             MemoryStream ms = new MemoryStream(HexToBytes("13-00-00-00-0B-52-65-67-65-78-00-61-62-63-00-69-75-00-00"));

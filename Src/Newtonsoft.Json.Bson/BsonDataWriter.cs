@@ -547,9 +547,20 @@ namespace Newtonsoft.Json.Bson
         /// </summary>
         /// <param name="pattern">The regex pattern.</param>
         /// <param name="options">The regex options.</param>
+        /// <exception cref="JsonWriterException"><paramref name="pattern"/> or <paramref name="options"/> contains a null character.</exception>
         public void WriteRegex(string pattern, string options)
         {
             ValidationUtils.ArgumentNotNull(pattern, nameof(pattern));
+
+            if (pattern.IndexOf('\0') >= 0)
+            {
+                throw ExceptionUtils.CreateJsonWriterException(this, "Regex pattern must not contain a null byte.", null);
+            }
+
+            if (options != null && options.IndexOf('\0') >= 0)
+            {
+                throw ExceptionUtils.CreateJsonWriterException(this, "Regex options must not contain a null byte.", null);
+            }
 
             // hack to update the writer state
             SetWriteState(JsonToken.Undefined, null);
