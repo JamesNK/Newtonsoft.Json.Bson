@@ -116,9 +116,9 @@ namespace Newtonsoft.Json.Bson
                     return true;
                 }
             }
-            catch (EndOfStreamException)
+            catch (EndOfStreamException ex)
             {
-                // Eat and set token none below.
+                EnsureDocumentComplete(ex);
             }
 
             SetToken(JsonToken.None);
@@ -140,9 +140,7 @@ namespace Newtonsoft.Json.Bson
             SetToken(JsonToken.StartObject);
             _bsonReaderState = BsonReaderState.CodeWScopeScopeObject;
 
-            ContainerContext newContext = new ContainerContext(BsonType.Object);
-            PushContext(newContext);
-            newContext.Length = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
+            await ReadDocumentAsync(BsonType.Object, cancellationToken).ConfigureAwait(false);
 
             return true;
         }
@@ -217,11 +215,16 @@ namespace Newtonsoft.Json.Bson
             JsonToken token = (!_readRootValueAsArray) ? JsonToken.StartObject : JsonToken.StartArray;
             BsonType type = (!_readRootValueAsArray) ? BsonType.Object : BsonType.Array;
 
+            await ReadDocumentAsync(type, cancellationToken).ConfigureAwait(false);
             SetToken(token);
-            ContainerContext newContext = new ContainerContext(type);
-            PushContext(newContext);
-            newContext.Length = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
             return true;
+        }
+
+        private async Task ReadDocumentAsync(BsonType type, CancellationToken cancellationToken)
+        {
+            EnsureDocumentHeaderFits();
+            int length = await _asyncReader.ReadInt32Async(cancellationToken).ConfigureAwait(false);
+            PushContext(type, length);
         }
 
         private async Task<bool> ReadNormalPropertyAsync(CancellationToken cancellationToken)
@@ -248,16 +251,12 @@ namespace Newtonsoft.Json.Bson
             }
             else if (context.Position == lengthMinusEnd)
             {
-                if (await ReadByteAsync(cancellationToken).ConfigureAwait(false) != 0)
+                if (await _asyncReader.ReadByteAsync(cancellationToken).ConfigureAwait(false) != 0)
                 {
                     throw ExceptionUtils.CreateJsonReaderException(this, "Unexpected end of object byte value.");
                 }
 
                 PopContext();
-                if (_currentContext != null)
-                {
-                    MovePosition(context.Length);
-                }
 
                 SetToken(context.Type == BsonType.Object ? JsonToken.EndObject : JsonToken.EndArray);
             }
@@ -353,18 +352,14 @@ namespace Newtonsoft.Json.Bson
                 {
                     SetToken(JsonToken.StartObject);
 
-                    ContainerContext newContext = new ContainerContext(BsonType.Object);
-                    PushContext(newContext);
-                    newContext.Length = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
+                    await ReadDocumentAsync(BsonType.Object, cancellationToken).ConfigureAwait(false);
                 }
                     break;
                 case BsonType.Array:
                 {
                     SetToken(JsonToken.StartArray);
 
-                    ContainerContext newContext = new ContainerContext(BsonType.Array);
-                    PushContext(newContext);
-                    newContext.Length = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
+                    await ReadDocumentAsync(BsonType.Array, cancellationToken).ConfigureAwait(false);
                 }
                     break;
                 case BsonType.Binary:
@@ -419,12 +414,18 @@ namespace Newtonsoft.Json.Bson
             int dataLength = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
 
             BsonBinaryType binaryType = (BsonBinaryType)await ReadByteAsync(cancellationToken).ConfigureAwait(false);
+            EnsureRemaining(dataLength);
 
 #pragma warning disable 612,618
             // the old binary type has the data length repeated in the data for some reason
             if (binaryType == BsonBinaryType.BinaryOld && !_jsonNet35BinaryCompatibility)
             {
-                dataLength = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
+                if (dataLength < sizeof(int) || await ReadInt32Async(cancellationToken).ConfigureAwait(false) != dataLength - sizeof(int))
+                {
+                    throw ExceptionUtils.CreateJsonReaderException(this, "Invalid legacy BSON binary length.");
+                }
+
+                dataLength -= sizeof(int);
             }
 #pragma warning restore 612,618
 
@@ -437,22 +438,19 @@ namespace Newtonsoft.Json.Bson
 
             StringBuilder builder = null;
 
-            int totalBytesRead = 0;
             // used in case of left over multibyte characters in the buffer
             int offset = 0;
             while (true)
             {
                 int count = offset;
                 byte b;
-                while (count < MaxCharBytesSize && (b = await _asyncReader.ReadByteAsync(cancellationToken).ConfigureAwait(false)) > 0)
+                while (count < MaxCharBytesSize && (b = await ReadByteAsync(cancellationToken).ConfigureAwait(false)) > 0)
                 {
                     _byteBuffer[count++] = b;
                 }
-                totalBytesRead += count - offset;
-
                 if (count < MaxCharBytesSize)
                 {
-                    return CompleteString(builder, count, totalBytesRead);
+                    return CompleteString(builder, count);
                 }
 
                 offset = AppendFullBuffer(ref builder);
@@ -463,10 +461,10 @@ namespace Newtonsoft.Json.Bson
         {
             int length = await ReadInt32Async(cancellationToken).ConfigureAwait(false);
 
-            MovePosition(length);
+            ReserveLengthString(length);
 
             string s = await GetStringAsync(length - 1, cancellationToken).ConfigureAwait(false);
-            await _asyncReader.ReadByteAsync(cancellationToken).ConfigureAwait(false);
+            ValidateStringTerminator(await _asyncReader.ReadByteAsync(cancellationToken).ConfigureAwait(false));
 
             return s;
         }
@@ -518,7 +516,7 @@ namespace Newtonsoft.Json.Bson
 
                     if (builder == null)
                     {
-                        builder = new StringBuilder(length);
+                        builder = new StringBuilder(MaxCharBytesSize);
                     }
 
                     int charCount = Encoding.UTF8.GetChars(_byteBuffer, 0, lastFullCharStop + 1, _charBuffer, 0);
@@ -564,10 +562,23 @@ namespace Newtonsoft.Json.Bson
             return (BsonType)(sbyte)await _asyncReader.ReadByteAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        private Task<byte[]> ReadBytesAsync(int count, CancellationToken cancellationToken)
+        private async Task<byte[]> ReadBytesAsync(int count, CancellationToken cancellationToken)
         {
             MovePosition(count);
-            return _asyncReader.ReadBytesAsync(count, cancellationToken);
+            if (CanReadBinaryDirectly(count))
+            {
+                return await _asyncReader.ReadBytesExactlyAsync(count, cancellationToken).ConfigureAwait(false);
+            }
+
+            List<byte[]> chunks = new List<byte[]>();
+            for (int remaining = count; remaining > 0;)
+            {
+                byte[] chunk = await _asyncReader.ReadBytesExactlyAsync(Math.Min(remaining, MaxBinaryChunkSize), cancellationToken).ConfigureAwait(false);
+                chunks.Add(chunk);
+                remaining -= chunk.Length;
+            }
+
+            return CombineBinaryChunks(chunks, count);
         }
 
         private async Task<JsonToken> GetContentTokenAsync(CancellationToken cancellationToken)

@@ -28,6 +28,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Text;
 #if DNXCORE50
@@ -840,6 +841,223 @@ namespace Newtonsoft.Json.Bson.Tests
         {
             BsonDataReader reader = new BsonDataReader(new MemoryStream());
             Assert.IsFalse(await reader.ReadAsync());
+        }
+
+        [Test]
+        public async Task RejectInvalidLengths()
+        {
+            string[] documents =
+            {
+                "04-00-00-00", // Document without space for its terminator.
+                "0D-00-00-00-05-61-00-FF-FF-FF-FF-00-00", // Negative binary length.
+                "0D-00-00-00-02-61-00-00-00-00-00-00-00", // Zero string length.
+                "0D-00-00-00-02-61-00-02-00-00-00-61-00", // String overlaps the document terminator.
+                "0D-00-00-00-03-61-00-06-00-00-00-00-00", // Child exceeds its parent.
+                "12-00-00-00-05-61-00-05-00-00-00-02-00-00-00-00-61-00" // Legacy binary lengths disagree.
+            };
+
+            foreach (bool useAsync in new[] { false, true })
+            {
+                foreach (string document in documents)
+                {
+                    using (var reader = new BsonDataReader(new MemoryStream(HexToBytes(document))))
+                    {
+                        await ExceptionAssert.ThrowsAsync<JsonReaderException>(async () =>
+                        {
+                            while (await ReadNext(reader, useAsync))
+                            {
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public async Task RejectTruncatedValuesWithoutAllocatingDeclaredLength()
+        {
+            const int declaredLength = 1024 * 1024;
+            foreach (bool useAsync in new[] { false, true })
+            {
+                foreach (bool binary in new[] { false, true })
+                {
+                    byte[] document;
+                    using (var stream = new MemoryStream())
+                    {
+                        using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
+                        {
+                            writer.Write(declaredLength + (binary ? 13 : 12));
+                            writer.Write((byte)(binary ? 0x05 : 0x02));
+                            writer.Write((byte)'a');
+                            writer.Write((byte)0);
+                            writer.Write(declaredLength);
+                            if (binary)
+                            {
+                                writer.Write((byte)0);
+                            }
+                            writer.Write((byte)'a');
+                        }
+                        document = stream.ToArray();
+                    }
+
+                    using (var stream = new MemoryStream(document))
+                    using (var reader = new BsonDataReader(stream))
+                    {
+                        await ExceptionAssert.ThrowsAsync<JsonReaderException>(() => ReadNext(reader, useAsync));
+                        Assert.AreEqual(4L, stream.Position);
+                    }
+
+                    using (var reader = new BsonDataReader(new ShortReadStream(document)))
+                    {
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+#if NET10_0_OR_GREATER
+                        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+#endif
+                        await ExceptionAssert.ThrowsAsync<JsonReaderException>(() => ReadNext(reader, useAsync));
+#if NET10_0_OR_GREATER
+                        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+                        Assert.IsTrue(allocated < declaredLength / 8, "Unexpected allocation: " + allocated);
+#endif
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public async Task ReadBinaryAndStringFromShortReads()
+        {
+            byte[] binary = new byte[20001];
+            for (int i = 0; i < binary.Length; i++)
+            {
+                binary[i] = (byte)(i % 251);
+            }
+            string text = "a" + new string(Euro, 300);
+            byte[] document;
+            using (var stream = new MemoryStream())
+            {
+                using (var writer = new BsonDataWriter(stream) { CloseOutput = false })
+                {
+                    writer.WriteStartArray();
+                    writer.WriteValue(binary);
+                    writer.WriteValue(text);
+                    writer.WriteEndArray();
+                }
+                document = stream.ToArray();
+            }
+
+            foreach (bool useAsync in new[] { false, true })
+            {
+                foreach (bool seekable in new[] { false, true })
+                {
+                    using (var reader = new BsonDataReader(new ShortReadStream(document, seekable)) { ReadRootValueAsArray = true })
+                    {
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        CollectionAssert.AreEqual(binary, (byte[])reader.Value);
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.AreEqual(text, reader.Value);
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        Assert.AreEqual(JsonToken.EndArray, reader.TokenType);
+                        Assert.IsFalse(await ReadNext(reader, useAsync));
+                    }
+                }
+            }
+        }
+
+#if NET10_0_OR_GREATER
+        [Test]
+        public async Task ReadLargeBinaryFromMemoryStreamWithOnePayloadAllocation()
+        {
+            byte[] binary = new byte[1024 * 1024];
+            binary[0] = 1;
+            binary[binary.Length - 1] = 2;
+            using (var stream = new MemoryStream())
+            {
+                using (var writer = new BsonDataWriter(stream) { CloseOutput = false })
+                {
+                    writer.WriteStartArray();
+                    writer.WriteValue(binary);
+                    writer.WriteEndArray();
+                }
+
+                foreach (bool useAsync in new[] { false, true })
+                {
+                    stream.Position = 0;
+                    using (var reader = new BsonDataReader(stream) { CloseInput = false, ReadRootValueAsArray = true })
+                    {
+                        Assert.IsTrue(await ReadNext(reader, useAsync));
+                        long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+                        bool read = await ReadNext(reader, useAsync);
+                        long allocated = GC.GetAllocatedBytesForCurrentThread() - allocatedBefore;
+
+                        Assert.IsTrue(read);
+                        Assert.IsTrue(allocated < binary.Length + 64 * 1024, "Unexpected allocation: " + allocated);
+                        CollectionAssert.AreEqual(binary, (byte[])reader.Value);
+                    }
+                }
+            }
+        }
+#endif
+
+        [Test]
+        public async Task ReadLegacyBinaryWithMatchingLengths()
+        {
+            byte[] document = HexToBytes("12-00-00-00-05-61-00-05-00-00-00-02-01-00-00-00-61-00");
+            foreach (bool useAsync in new[] { false, true })
+            {
+                using (var reader = new BsonDataReader(new MemoryStream(document)))
+                {
+                    Assert.IsTrue(await ReadNext(reader, useAsync));
+                    Assert.IsTrue(await ReadNext(reader, useAsync));
+                    Assert.IsTrue(await ReadNext(reader, useAsync));
+                    CollectionAssert.AreEqual(new byte[] { 0x61 }, (byte[])reader.Value);
+                    Assert.IsTrue(await ReadNext(reader, useAsync));
+                    Assert.AreEqual(JsonToken.EndObject, reader.TokenType);
+                }
+            }
+        }
+
+        private static Task<bool> ReadNext(BsonDataReader reader, bool useAsync)
+        {
+            return useAsync ? reader.ReadAsync() : Task.FromResult(reader.Read());
+        }
+
+        private sealed class ShortReadStream : MemoryStream
+        {
+            public ShortReadStream(byte[] data, bool seekable = false) : base(data)
+            {
+                CanSeek = seekable;
+            }
+
+            public override bool CanSeek { get; }
+            // For seekable buffering streams, Length can represent only the bytes read so far.
+            public override long Length => CanSeek ? base.Position : throw new NotSupportedException();
+
+            public override long Position
+            {
+                get => CanSeek ? base.Position : throw new NotSupportedException();
+                set
+                {
+                    if (!CanSeek)
+                    {
+                        throw new NotSupportedException();
+                    }
+
+                    base.Position = value;
+                }
+            }
+
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                return base.Read(buffer, offset, Math.Min(count, 7));
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                return Task.FromResult(Read(buffer, offset, count));
+            }
         }
 
         [Test]

@@ -39,6 +39,7 @@ namespace Newtonsoft.Json.Bson
     public partial class BsonDataReader : JsonReader
     {
         private const int MaxCharBytesSize = 128;
+        private const int MaxBinaryChunkSize = 8192;
         private static readonly byte[] SeqRange1 = new byte[] { 0, 127 }; // range of 1-byte sequence
         private static readonly byte[] SeqRange2 = new byte[] { 194, 223 }; // range of 2-byte sequence
         private static readonly byte[] SeqRange3 = new byte[] { 224, 239 }; // range of 3-byte sequence
@@ -228,8 +229,9 @@ namespace Newtonsoft.Json.Bson
 
                 return true;
             }
-            catch (EndOfStreamException)
+            catch (EndOfStreamException ex)
             {
+                EnsureDocumentComplete(ex);
                 SetToken(JsonToken.None);
                 return false;
             }
@@ -275,9 +277,7 @@ namespace Newtonsoft.Json.Bson
                         SetToken(JsonToken.StartObject);
                         _bsonReaderState = BsonReaderState.CodeWScopeScopeObject;
 
-                        ContainerContext newContext = new ContainerContext(BsonType.Object);
-                        PushContext(newContext);
-                        newContext.Length = ReadInt32();
+                        ReadDocument(BsonType.Object);
 
                         return true;
                     }
@@ -358,10 +358,8 @@ namespace Newtonsoft.Json.Bson
                     JsonToken token = (!_readRootValueAsArray) ? JsonToken.StartObject : JsonToken.StartArray;
                     BsonType type = (!_readRootValueAsArray) ? BsonType.Object : BsonType.Array;
 
+                    ReadDocument(type);
                     SetToken(token);
-                    ContainerContext newContext = new ContainerContext(type);
-                    PushContext(newContext);
-                    newContext.Length = ReadInt32();
                     return true;
                 }
                 case State.Complete:
@@ -404,16 +402,12 @@ namespace Newtonsoft.Json.Bson
                     }
                     else if (context.Position == lengthMinusEnd)
                     {
-                        if (ReadByte() != 0)
+                        if (_reader.ReadByte() != 0)
                         {
                             throw ExceptionUtils.CreateJsonReaderException(this, "Unexpected end of object byte value.");
                         }
 
                         PopContext();
-                        if (_currentContext != null)
-                        {
-                            MovePosition(context.Length);
-                        }
 
                         JsonToken endToken = (context.Type == BsonType.Object) ? JsonToken.EndObject : JsonToken.EndArray;
                         SetToken(endToken);
@@ -451,10 +445,68 @@ namespace Newtonsoft.Json.Bson
             }
         }
 
-        private void PushContext(ContainerContext newContext)
+        private void ReadDocument(BsonType type)
         {
-            _stack.Add(newContext);
-            _currentContext = newContext;
+            EnsureDocumentHeaderFits();
+            PushContext(type, _reader.ReadInt32());
+        }
+
+        private void EnsureDocumentHeaderFits()
+        {
+            if (_currentContext != null)
+            {
+                EnsureRemaining(sizeof(int));
+            }
+        }
+
+        private void PushContext(BsonType type, int length)
+        {
+            if (length < sizeof(int) + 1)
+            {
+                throw ExceptionUtils.CreateJsonReaderException(this, "Invalid BSON document length.");
+            }
+
+            if (_currentContext != null)
+            {
+                // Reserve the entire child in its parent, including its length prefix and terminator.
+                MovePosition(length);
+            }
+            else
+            {
+                // Seekable buffering streams can report only the bytes read so far.
+                Stream stream = GetDirectInputStream();
+                if (stream?.GetType() == typeof(MemoryStream) && length - sizeof(int) > stream.Length - stream.Position)
+                {
+                    throw ExceptionUtils.CreateJsonReaderException(this, "BSON document length exceeds the remaining stream length.");
+                }
+            }
+
+            _currentContext = new ContainerContext(type) { Length = length, Position = sizeof(int) };
+            _stack.Add(_currentContext);
+        }
+
+        private Stream GetDirectInputStream()
+        {
+            // A custom BinaryReader may buffer data beyond the stream's logical read position.
+            Type readerType = _reader.GetType();
+            if (readerType == typeof(BinaryReader)
+#if HAVE_ASYNC
+                || readerType == typeof(AsyncBinaryReader)
+#endif
+            )
+            {
+                return _reader.BaseStream;
+            }
+
+            return null;
+        }
+
+        private void EnsureDocumentComplete(EndOfStreamException ex)
+        {
+            if (_currentContext != null)
+            {
+                throw ExceptionUtils.CreateJsonReaderException(this, "Unexpected end when reading BSON.", ex);
+            }
         }
 
         private byte ReadByte()
@@ -487,18 +539,14 @@ namespace Newtonsoft.Json.Bson
                 {
                     SetToken(JsonToken.StartObject);
 
-                    ContainerContext newContext = new ContainerContext(BsonType.Object);
-                    PushContext(newContext);
-                    newContext.Length = ReadInt32();
+                    ReadDocument(BsonType.Object);
                     break;
                 }
                 case BsonType.Array:
                 {
                     SetToken(JsonToken.StartArray);
 
-                    ContainerContext newContext = new ContainerContext(BsonType.Array);
-                    PushContext(newContext);
-                    newContext.Length = ReadInt32();
+                    ReadDocument(BsonType.Array);
                     break;
                 }
                 case BsonType.Binary:
@@ -580,12 +628,18 @@ namespace Newtonsoft.Json.Bson
             int dataLength = ReadInt32();
 
             binaryType = (BsonBinaryType)ReadByte();
+            EnsureRemaining(dataLength);
 
 #pragma warning disable 612,618
             // the old binary type has the data length repeated in the data for some reason
             if (binaryType == BsonBinaryType.BinaryOld && !_jsonNet35BinaryCompatibility)
             {
-                dataLength = ReadInt32();
+                if (dataLength < sizeof(int) || ReadInt32() != dataLength - sizeof(int))
+                {
+                    throw ExceptionUtils.CreateJsonReaderException(this, "Invalid legacy BSON binary length.");
+                }
+
+                dataLength -= sizeof(int);
             }
 #pragma warning restore 612,618
 
@@ -598,34 +652,29 @@ namespace Newtonsoft.Json.Bson
 
             StringBuilder builder = null;
 
-            int totalBytesRead = 0;
             // used in case of left over multibyte characters in the buffer
             int offset = 0;
             while (true)
             {
                 int count = offset;
                 byte b;
-                while (count < MaxCharBytesSize && (b = _reader.ReadByte()) > 0)
+                while (count < MaxCharBytesSize && (b = ReadByte()) > 0)
                 {
                     _byteBuffer[count++] = b;
                 }
-                totalBytesRead += count - offset;
-
                 if (count < MaxCharBytesSize)
                 {
-                    return CompleteString(builder, count, totalBytesRead);
+                    return CompleteString(builder, count);
                 }
 
                 offset = AppendFullBuffer(ref builder);
             }
         }
 
-        private string CompleteString(StringBuilder builder, int count, int totalBytesRead)
+        private string CompleteString(StringBuilder builder, int count)
         {
             // the terminator has been read so decode all remaining bytes, including any incomplete character
             int length = Encoding.UTF8.GetChars(_byteBuffer, 0, count, _charBuffer, 0);
-
-            MovePosition(totalBytesRead + 1);
 
             if (builder == null)
             {
@@ -671,12 +720,30 @@ namespace Newtonsoft.Json.Bson
         {
             int length = ReadInt32();
 
-            MovePosition(length);
+            ReserveLengthString(length);
 
             string s = GetString(length - 1);
-            _reader.ReadByte();
+            ValidateStringTerminator(_reader.ReadByte());
 
             return s;
+        }
+
+        private void ReserveLengthString(int length)
+        {
+            if (length < 1)
+            {
+                throw ExceptionUtils.CreateJsonReaderException(this, "Invalid BSON string length.");
+            }
+
+            MovePosition(length);
+        }
+
+        private void ValidateStringTerminator(byte terminator)
+        {
+            if (terminator != 0)
+            {
+                throw ExceptionUtils.CreateJsonReaderException(this, "Unexpected end of BSON string byte value.");
+            }
         }
 
         private string GetString(int length)
@@ -726,7 +793,7 @@ namespace Newtonsoft.Json.Bson
 
                     if (builder == null)
                     {
-                        builder = new StringBuilder(length);
+                        builder = new StringBuilder(MaxCharBytesSize);
                     }
 
                     int charCount = Encoding.UTF8.GetChars(_byteBuffer, 0, lastFullCharStop + 1, _charBuffer, 0);
@@ -841,13 +908,76 @@ namespace Newtonsoft.Json.Bson
 
         private void MovePosition(int count)
         {
+            EnsureRemaining(count);
             _currentContext.Position += count;
+        }
+
+        private void EnsureRemaining(int count)
+        {
+            if (count < 0 || count > _currentContext.Length - 1 - _currentContext.Position)
+            {
+                throw ExceptionUtils.CreateJsonReaderException(this, "Read past end of current container context.");
+            }
         }
 
         private byte[] ReadBytes(int count)
         {
             MovePosition(count);
-            return _reader.ReadBytes(count);
+            if (CanReadBinaryDirectly(count))
+            {
+                return ReadBinaryChunk(count);
+            }
+
+            // Do not allocate the final array until the declared bytes have actually arrived.
+            List<byte[]> chunks = new List<byte[]>();
+            for (int remaining = count; remaining > 0;)
+            {
+                byte[] chunk = ReadBinaryChunk(Math.Min(remaining, MaxBinaryChunkSize));
+                chunks.Add(chunk);
+                remaining -= chunk.Length;
+            }
+
+            return CombineBinaryChunks(chunks, count);
+        }
+
+        private bool CanReadBinaryDirectly(int count)
+        {
+            if (count <= MaxBinaryChunkSize)
+            {
+                return true;
+            }
+
+            // Only trust Length and Position to justify a large allocation on these exact types.
+            // Wrappers and subclasses can be seekable but expose buffering or overridden length semantics.
+            Stream stream = GetDirectInputStream();
+            Type streamType = stream?.GetType();
+            return (streamType == typeof(MemoryStream) || streamType == typeof(FileStream))
+                && stream.CanSeek
+                && count <= stream.Length - stream.Position;
+        }
+
+        private byte[] ReadBinaryChunk(int count)
+        {
+            byte[] bytes = _reader.ReadBytes(count);
+            if (bytes.Length != count)
+            {
+                throw new EndOfStreamException("Unable to read beyond the end of the stream.");
+            }
+
+            return bytes;
+        }
+
+        private static byte[] CombineBinaryChunks(List<byte[]> chunks, int count)
+        {
+            byte[] bytes = new byte[count];
+            int offset = 0;
+            foreach (byte[] chunk in chunks)
+            {
+                Buffer.BlockCopy(chunk, 0, bytes, offset, chunk.Length);
+                offset += chunk.Length;
+            }
+
+            return bytes;
         }
     }
 }
