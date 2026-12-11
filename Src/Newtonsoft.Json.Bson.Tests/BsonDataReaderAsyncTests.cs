@@ -49,6 +49,82 @@ namespace Newtonsoft.Json.Bson.Tests
         private const char Euro = '\u20ac';
 
         [Test]
+        public async Task ReadCStringsAcrossUtf8BufferBoundariesAsync()
+        {
+            foreach (string value in BsonDataReaderTests.GetCStringBoundaryValues())
+            {
+                foreach (bool regex in new[] { false, true })
+                {
+                    using (MemoryStream stream = new MemoryStream(BsonDataReaderTests.CreateCStringBoundaryDocument(value, regex)))
+                    using (BsonDataReader reader = new BsonDataReader(stream))
+                    {
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.StartObject, reader.TokenType);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual(regex ? "regex" : value, reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.String, reader.TokenType);
+                        Assert.AreEqual(regex ? "/" + value + "/im" : "a", reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual("after", reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                        Assert.AreEqual(42L, reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.EndObject, reader.TokenType);
+                        Assert.AreEqual(stream.Length, stream.Position);
+                        Assert.IsFalse(await reader.ReadAsync());
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public async Task ReadMalformedCStringsAsync()
+        {
+            foreach (byte[] value in BsonDataReaderTests.GetMalformedCStringValues())
+            {
+                string expected = Encoding.UTF8.GetString(value);
+
+                foreach (bool regex in new[] { false, true })
+                {
+                    using (MemoryStream stream = new MemoryStream(BsonDataReaderTests.CreateRawCStringDocument(value, regex)))
+                    using (BsonDataReader reader = new BsonDataReader(stream))
+                    {
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.StartObject, reader.TokenType);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual(regex ? "regex" : expected, reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        if (regex)
+                        {
+                            Assert.AreEqual(JsonToken.String, reader.TokenType);
+                            Assert.AreEqual("/" + expected + "/im", reader.Value);
+                        }
+                        else
+                        {
+                            Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                            Assert.AreEqual(1L, reader.Value);
+                        }
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual("after", reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                        Assert.AreEqual(42L, reader.Value);
+                        Assert.IsTrue(await reader.ReadAsync());
+                        Assert.AreEqual(JsonToken.EndObject, reader.TokenType);
+                        Assert.AreEqual(stream.Length, stream.Position);
+                        Assert.IsFalse(await reader.ReadAsync());
+                    }
+                }
+            }
+        }
+
+        [Test]
         public async Task ReadSingleObjectAsync()
         {
             byte[] data = HexToBytes("0F-00-00-00-10-42-6C-61-68-00-01-00-00-00-00");

@@ -55,6 +55,195 @@ namespace Newtonsoft.Json.Bson.Tests
         private const char Euro = '\u20ac';
 
         [Test]
+        public void ReadCStringsAcrossUtf8BufferBoundaries()
+        {
+            foreach (string value in GetCStringBoundaryValues())
+            {
+                foreach (bool regex in new[] { false, true })
+                {
+                    using (MemoryStream stream = new MemoryStream(CreateCStringBoundaryDocument(value, regex)))
+                    using (BsonDataReader reader = new BsonDataReader(stream))
+                    {
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.StartObject, reader.TokenType);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual(regex ? "regex" : value, reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.String, reader.TokenType);
+                        Assert.AreEqual(regex ? "/" + value + "/im" : "a", reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual("after", reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                        Assert.AreEqual(42L, reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.EndObject, reader.TokenType);
+                        Assert.AreEqual(stream.Length, stream.Position);
+                        Assert.IsFalse(reader.Read());
+                    }
+                }
+            }
+        }
+
+        internal static IEnumerable<string> GetCStringBoundaryValues()
+        {
+            foreach (string character in new[] { "a", "\u00e9", "\u3042", "\ud83d\ude00" })
+            {
+                foreach (int prefixLength in new[] { 0, 1, 2, 3 })
+                {
+                    foreach (int repetitions in new[] { 0, 1, 31, 32, 33, 42, 43, 63, 64, 65, 84, 85, 86, 127, 128, 129, 169, 170, 171, 255, 256, 511 })
+                    {
+                        StringBuilder builder = new StringBuilder(new string('x', prefixLength));
+                        for (int i = 0; i < repetitions; i++)
+                        {
+                            builder.Append(character);
+                        }
+
+                        yield return builder.ToString();
+                    }
+                }
+            }
+        }
+
+        internal static byte[] CreateCStringBoundaryDocument(string value, bool regex)
+        {
+            using (MemoryStream stream = new MemoryStream())
+            {
+                using (BsonDataWriter writer = new BsonDataWriter(stream) { CloseOutput = false })
+                {
+                    writer.WriteStartObject();
+                    writer.WritePropertyName(regex ? "regex" : value);
+                    if (regex)
+                    {
+                        writer.WriteRegex(value, "im");
+                    }
+                    else
+                    {
+                        writer.WriteValue("a");
+                    }
+
+                    writer.WritePropertyName("after");
+                    writer.WriteValue(42);
+                    writer.WriteEndObject();
+                    writer.Flush();
+                }
+
+                return stream.ToArray();
+            }
+        }
+
+        internal static IEnumerable<byte[]> GetMalformedCStringValues()
+        {
+            yield return Repeat(0x80, 128);
+            yield return Concat(new byte[] { 0xC2 }, Repeat(0x80, 127));
+            yield return Concat(new byte[] { (byte)'a' }, Repeat(0x80, 128));
+            yield return Repeat(0xFF, 200);
+            yield return Concat(Repeat((byte)'a', 126), new byte[] { 0xE3, 0x81 });
+            yield return Concat(Repeat((byte)'a', 127), new byte[] { 0xE3 });
+        }
+
+        private static byte[] Repeat(byte value, int count)
+        {
+            byte[] bytes = new byte[count];
+            for (int i = 0; i < count; i++)
+            {
+                bytes[i] = value;
+            }
+
+            return bytes;
+        }
+
+        private static byte[] Concat(byte[] first, byte[] second)
+        {
+            byte[] bytes = new byte[first.Length + second.Length];
+            Array.Copy(first, bytes, first.Length);
+            Array.Copy(second, 0, bytes, first.Length, second.Length);
+            return bytes;
+        }
+
+        internal static byte[] CreateRawCStringDocument(byte[] value, bool regex)
+        {
+            using (MemoryStream stream = new MemoryStream())
+            {
+                BinaryWriter writer = new BinaryWriter(stream);
+                writer.Write(0);
+                if (regex)
+                {
+                    writer.Write((byte)BsonType.Regex);
+                    writer.Write(Encoding.UTF8.GetBytes("regex"));
+                    writer.Write((byte)0);
+                    writer.Write(value);
+                    writer.Write((byte)0);
+                    writer.Write(Encoding.UTF8.GetBytes("im"));
+                    writer.Write((byte)0);
+                }
+                else
+                {
+                    writer.Write((byte)BsonType.Integer);
+                    writer.Write(value);
+                    writer.Write((byte)0);
+                    writer.Write(1);
+                }
+
+                writer.Write((byte)BsonType.Integer);
+                writer.Write(Encoding.UTF8.GetBytes("after"));
+                writer.Write((byte)0);
+                writer.Write(42);
+                writer.Write((byte)0);
+                writer.Flush();
+
+                byte[] bytes = stream.ToArray();
+                BitConverter.GetBytes(bytes.Length).CopyTo(bytes, 0);
+                return bytes;
+            }
+        }
+
+        [Test]
+        public void ReadMalformedCStrings()
+        {
+            foreach (byte[] value in GetMalformedCStringValues())
+            {
+                string expected = Encoding.UTF8.GetString(value);
+
+                foreach (bool regex in new[] { false, true })
+                {
+                    using (MemoryStream stream = new MemoryStream(CreateRawCStringDocument(value, regex)))
+                    using (BsonDataReader reader = new BsonDataReader(stream))
+                    {
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.StartObject, reader.TokenType);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual(regex ? "regex" : expected, reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        if (regex)
+                        {
+                            Assert.AreEqual(JsonToken.String, reader.TokenType);
+                            Assert.AreEqual("/" + expected + "/im", reader.Value);
+                        }
+                        else
+                        {
+                            Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                            Assert.AreEqual(1L, reader.Value);
+                        }
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.PropertyName, reader.TokenType);
+                        Assert.AreEqual("after", reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.Integer, reader.TokenType);
+                        Assert.AreEqual(42L, reader.Value);
+                        Assert.IsTrue(reader.Read());
+                        Assert.AreEqual(JsonToken.EndObject, reader.TokenType);
+                        Assert.AreEqual(stream.Length, stream.Position);
+                        Assert.IsFalse(reader.Read());
+                    }
+                }
+            }
+        }
+
+        [Test]
         public void DeserializeLargeBsonObject()
         {
             byte[] data = System.IO.File.ReadAllBytes(ResolvePath(@"SpaceShipV2.bson"));
